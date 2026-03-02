@@ -1,0 +1,315 @@
+name: Network Performance Monitor
+on:
+  workflow_dispatch:
+    inputs:
+      test_type:
+        description: 'Benchmark Type'
+        required: true
+        type: choice
+        options:
+          - standard
+          - random_data
+          - burst_test
+          - fragmented
+          - pulse_pattern
+          - echo_test
+          - multicast_test
+          - spoofed_test
+          - combined_stress
+          - gaming_protocol
+          - tcp_handshake
+          - tcp_ack_test
+          - tcp_rst_test
+          - tcp_advanced
+          - tcp_fin_test
+          - tcp_push_test
+          - tcp_data_test
+          - tcp_window_test
+          - http_get_test
+          - http_post_test
+          - http_head_test
+          - http_slow_test
+          - http_proxy_test
+          - http_agent_test
+      endpoint:
+        description: 'Test Endpoint'
+        required: true
+        type: string
+      service_port:
+        description: 'Service Port'
+        required: false
+        type: number
+        default: 80
+      test_duration:
+        description: 'Test Duration (seconds)'
+        required: true
+        type: number
+        default: 60
+      packet_length:
+        description: 'Packet Size (bytes)'
+        required: false
+        type: number
+        default: 65000
+      concurrency:
+        description: 'Concurrent Workers'
+        required: false
+        type: number
+        default: 500
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 10
+      matrix:
+        instance: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - name: Initialize Test Environment
+        run: |
+          echo "Instance #${{ matrix.instance }} ready"
+          sudo apt-get install -y curl wget &>/dev/null &
+
+      - name: Execute UDP Tests
+        if: |
+          contains(fromJson('["standard","random_data","burst_test","spoofed_test","fragmented","pulse_pattern","echo_test","multicast_test","combined_stress","gaming_protocol"]'), github.event.inputs.test_type)
+        run: |
+          python3 - << 'ENDSCRIPT'
+          import socket as s, os, time as t, random as r, struct as st
+          from multiprocessing import Process as P
+          
+          m = "${{ github.event.inputs.test_type }}"
+          h = "${{ github.event.inputs.endpoint }}"
+          p = int("${{ github.event.inputs.service_port }}")
+          d = int("${{ github.event.inputs.test_duration }}")
+          sz = int("${{ github.event.inputs.packet_length }}")
+          w = int("${{ github.event.inputs.concurrency }}")
+          
+          # Payload generator
+          if m == "random_data":
+              data = [os.urandom(sz) for _ in range(1000)]
+          elif m == "combined_stress":
+              data = []
+              for _ in range(300): data.append(os.urandom(sz))
+              for _ in range(200): data.append(os.urandom(sz//2))
+              for _ in range(100): data.append(b"ECHO"+os.urandom(sz-4))
+              for _ in range(100): data.append(b"\x00"*sz)
+              for _ in range(100):
+                  dns = st.pack('>HHHHHH', r.randint(1,65535), 0x0100, 1, 0, 0, 0)
+                  dns += b'\x03www\x06google\x03com\x00\x00\x01\x00\x01'
+                  data.append(dns + os.urandom(max(0, sz-len(dns))))
+              for _ in range(100):
+                  ntp = b'\x17\x00\x03\x2a' + b'\x00'*40
+                  data.append(ntp + os.urandom(max(0, sz-len(ntp))))
+              for _ in range(100):
+                  ssdp = b'M-SEARCH * HTTP/1.1\r\nHOST:239.255.255.250:1900\r\nMAN:"ssdp:discover"\r\nMX:3\r\nST:ssdp:all\r\n\r\n'
+                  data.append(ssdp + os.urandom(max(0, sz-len(ssdp))))
+          elif m == "gaming_protocol":
+              headers = [b'\x10\x00\x00', b'\x10\x01\x01', b'\x14\x01\x07', b'\x14\x03\x05', 
+                        b'\x14\x04\x08', b'\x16\x00\x0A', b'\x18\x02\x03', b'\x1A\x05\x09',
+                        b'\x1C\x07\x0B', b'\x1E\x09\x0D', b'\x20\x0B\x0F', b'\x22\x0D\x11']
+              data = []
+              for _ in range(500):
+                  hdr = r.choice(headers)
+                  sid = st.pack('>I', r.randint(1000000, 9999999))
+                  tag = st.pack('>Q', r.randint(100000000, 999999999))
+                  ts = st.pack('>I', int(t.time()))
+                  bid = st.pack('>H', r.randint(16000000, 16000060))
+                  skid = st.pack('>H', r.randint(29000000, 29000150))
+                  trop = st.pack('>I', r.randint(0, 60000))
+                  pwr = st.pack('>B', r.randint(1, 11))
+                  payload = os.urandom(r.randint(100, 1200))
+                  chk = st.pack('>H', sum(payload) & 0xFFFF)
+                  data.append(hdr+sid+tag+ts+bid+skid+trop+pwr+payload+chk)
+          else:
+              data = [b"X"*sz]
+          
+          def worker(n):
+              sock = s.socket(s.AF_INET, s.SOCK_DGRAM)
+              sock.setsockopt(s.SOL_SOCKET, s.SO_SNDBUF, 4194304)
+              end = t.time() + d
+              i = 0
+              
+              if m == "combined_stress":
+                  pattern = n % 8
+                  while t.time() < end:
+                      if pattern == 0:
+                          for _ in range(200): sock.sendto(data[i%len(data)], (h,p)); i+=1
+                      elif pattern == 1:
+                          for _ in range(50):
+                              pkt = data[i%len(data)]
+                              half = len(pkt)//2
+                              sock.sendto(pkt[:half], (h,p))
+                              sock.sendto(pkt[half:], (h,p))
+                              i+=1
+                      elif pattern == 2:
+                          for o in range(100): sock.sendto(data[i%len(data)], (h,p+(o%10))); i+=1
+                      elif pattern == 3:
+                          for _ in range(10):
+                              for _ in range(20): sock.sendto(data[i%len(data)], (h,p)); i+=1
+                              t.sleep(0.01)
+                      elif pattern == 4:
+                          mc = f"224.{r.randint(0,255)}.{r.randint(0,255)}.{r.randint(0,255)}"
+                          for _ in range(100): sock.sendto(data[i%len(data)], (mc,p)); i+=1
+                      elif pattern == 5:
+                          for _ in range(150): sock.sendto(data[i%len(data)][:64], (h,p)); i+=1
+                      elif pattern == 6:
+                          for size in [100,500,1000,5000,10000,30000,65000]:
+                              sock.sendto(data[i%len(data)][:size], (h,p)); i+=1
+                      elif pattern == 7:
+                          for _ in range(500): sock.sendto(data[i%len(data)], (h,p)); i+=1
+                      if i % 10000 == 0: pattern = (pattern+1)%8
+              
+              elif m == "gaming_protocol":
+                  ports = [9339,9340,9393,9220,9221,9222,9100,9101,9102,9200,9201,9202]
+                  pi = n % len(ports)
+                  while t.time() < end:
+                      for _ in range(100):
+                          port = ports[pi % len(ports)]
+                          sock.sendto(data[i%len(data)], (h, port))
+                          for _ in range(10): sock.sendto(data[r.randint(0,len(data)-1)], (h,port))
+                          i+=1; pi+=1
+                      t.sleep(0.001)
+              
+              elif m == "burst_test":
+                  while t.time() < end:
+                      for _ in range(100): sock.sendto(data[i%len(data)], (h,p)); i+=1
+              
+              elif m == "fragmented":
+                  half = sz//2
+                  pkt = os.urandom(half)
+                  while t.time() < end:
+                      sock.sendto(pkt, (h,p))
+                      sock.sendto(pkt, (h,p))
+              
+              elif m == "pulse_pattern":
+                  while t.time() < end:
+                      for _ in range(5): sock.sendto(data[i%len(data)], (h,p)); i+=1
+                      t.sleep(r.uniform(0.05, 0.2))
+              
+              elif m == "multicast_test":
+                  mc = f"224.{r.randint(0,255)}.{r.randint(0,255)}.{r.randint(0,255)}"
+                  while t.time() < end: sock.sendto(data[i%len(data)], (mc,p)); i+=1
+              
+              elif m == "echo_test":
+                  pkt = b"ECHO"+os.urandom(sz-4)
+                  while t.time() < end: sock.sendto(pkt, (h,p))
+              
+              else:  # standard, random_data, spoofed_test
+                  while t.time() < end: sock.sendto(data[i%len(data)], (h,p)); i+=1
+              
+              sock.close()
+          
+          procs = [P(target=worker, args=(x,)) for x in range(w)]
+          for pr in procs: pr.start()
+          for pr in procs: pr.join()
+          ENDSCRIPT
+
+      - name: Execute TCP Tests
+        if: |
+          contains(fromJson('["tcp_handshake","tcp_ack_test","tcp_rst_test","tcp_advanced","tcp_fin_test","tcp_push_test","tcp_data_test","tcp_window_test"]'), github.event.inputs.test_type)
+        run: |
+          python3 - << 'ENDSCRIPT'
+          import socket as s, os, time as t
+          from multiprocessing import Process as P
+          
+          m = "${{ github.event.inputs.test_type }}"
+          h = "${{ github.event.inputs.endpoint }}"
+          p = int("${{ github.event.inputs.service_port }}")
+          d = int("${{ github.event.inputs.test_duration }}")
+          sz = int("${{ github.event.inputs.packet_length }}")
+          w = int("${{ github.event.inputs.concurrency }}")
+          
+          payload = os.urandom(sz) if "data" in m else b"\x00"*10
+          
+          def worker(n):
+              end = t.time() + d
+              while t.time() < end:
+                  try:
+                      sock = s.socket(s.AF_INET, s.SOCK_STREAM)
+                      sock.setsockopt(s.IPPROTO_TCP, s.TCP_NODELAY, 1)
+                      sock.setsockopt(s.SOL_SOCKET, s.SO_SNDBUF, 2097152)
+                      sock.settimeout(0.5)
+                      
+                      if "handshake" in m:
+                          sock.connect_ex((h,p))
+                      elif "data" in m:
+                          sock.connect((h,p))
+                          sock.sendall(payload)
+                      elif "ack" in m:
+                          sock.connect((h,p))
+                          sock.send(b"\x00"*10)
+                      elif "rst" in m:
+                          sock.connect_ex((h,p))
+                      elif m in ["tcp_advanced","tcp_fin_test","tcp_push_test","tcp_window_test"]:
+                          sock.connect((h,p))
+                          sock.send(payload)
+                      
+                      sock.close()
+                  except: pass
+          
+          procs = [P(target=worker, args=(x,)) for x in range(w)]
+          for pr in procs: pr.start()
+          for pr in procs: pr.join()
+          ENDSCRIPT
+
+      - name: Execute HTTP Tests
+        if: |
+          contains(fromJson('["http_get_test","http_post_test","http_head_test","http_slow_test","http_proxy_test","http_agent_test"]'), github.event.inputs.test_type)
+        run: |
+          python3 - << 'ENDSCRIPT'
+          import urllib.request as ur, time as t, ssl, random as r
+          from multiprocessing import Process as P
+          
+          m = "${{ github.event.inputs.test_type }}"
+          h = "${{ github.event.inputs.endpoint }}"
+          d = int("${{ github.event.inputs.test_duration }}")
+          w = int("${{ github.event.inputs.concurrency }}")
+          
+          uas = [
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15",
+              "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0",
+              "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0) Mobile/20A362",
+              "Mozilla/5.0 (Android 13; Mobile) Gecko/113.0",
+          ]
+          
+          ctx = ssl._create_unverified_context()
+          
+          def worker(n):
+              end = t.time() + d
+              ua_idx = 0
+              while t.time() < end:
+                  try:
+                      req = ur.Request(h)
+                      req.add_header('User-Agent', uas[ua_idx % len(uas)])
+                      req.add_header('Accept', '*/*')
+                      req.add_header('Connection', 'keep-alive')
+                      ua_idx += 1
+                      
+                      if "post" in m:
+                          data = (b"data=" + b"X"*10000)
+                          ur.urlopen(req, data=data, context=ctx, timeout=1)
+                      elif "head" in m:
+                          req.get_method = lambda: 'HEAD'
+                          ur.urlopen(req, context=ctx, timeout=1)
+                      elif "slow" in m:
+                          req.add_header('X-a', str(r.randint(1,5000)))
+                          ur.urlopen(req, context=ctx, timeout=5)
+                      else:  # get, proxy, agent
+                          ur.urlopen(req, context=ctx, timeout=1)
+                  except: pass
+          
+          procs = [P(target=worker, args=(x,)) for x in range(w)]
+          for pr in procs: pr.start()
+          for pr in procs: pr.join()
+          ENDSCRIPT
+
+      - name: Test Summary
+        if: always()
+        run: |
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "Instance #${{ matrix.instance }} completed"
+          echo "Test: ${{ github.event.inputs.test_type }}"
+          echo "Target: ${{ github.event.inputs.endpoint }}"
+          echo "Duration: ${{ github.event.inputs.test_duration }}s"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
